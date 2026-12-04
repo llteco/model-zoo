@@ -33,6 +33,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 
+import onnx
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -46,6 +47,95 @@ def _tracing() -> bool:
     """Whether a tracer or an exporter is recording: no Python integers from
     tensor contents then."""
     return torch.jit.is_tracing() or torch.compiler.is_compiling()  # pyright: ignore[reportPrivateImportUsage]
+
+
+ATTENTION_HEAD_SIZE = 32
+"""The head dimension the exported attention is padded to: TensorRT gives its
+dedicated attention kernel (the one that never materializes the ``patch x
+patch`` scores, 166 MiB instead of 2.6 GiB for one stage-3 block on a
+building) only to fp16 with a head size it knows; 18 in fp32 it refuses."""
+
+
+@torch.library.custom_op("zoo::patch_attention", mutates_args=())
+def patch_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    keep: Tensor,
+    scale: float,
+    head_size: int,
+) -> Tensor:
+    """``softmax(q k^T * scale) v`` over the keys ``keep`` marks: the reference's
+    attention, in fp32 as it runs it. The export is the ONNX ``Attention``
+    operator with the head dimension padded to ``ATTENTION_HEAD_SIZE`` in fp16,
+    which is what TensorRT's dedicated kernel takes."""
+
+    del head_size  # the export pads to it; the eager attention needs no padding
+    scores = query @ key.transpose(-1, -2) * scale
+    return torch.softmax(scores.masked_fill(~keep, -torch.inf), dim=-1) @ value
+
+
+@patch_attention.register_fake
+def _(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    keep: Tensor,
+    scale: float,
+    head_size: int,
+) -> Tensor:
+    del keep, scale, head_size
+    return torch.empty_like(query)
+
+
+def _constant(value, kind: str):
+    """The Python value of a scalar the tracer passes as a graph node."""
+    return torch.onnx.symbolic_helper._maybe_get_const(value, kind)  # pyright: ignore[reportPrivateImportUsage]
+
+
+def _symbolic_patch_attention(g, query, key, value, keep, scale, head_size):
+    """The ONNX ``Attention`` operator (opset 23): ``[batch, heads, slots,
+    dim]`` inputs with one head each, a boolean key mask shared by the heads
+    and the queries, the head dimension zero-padded (a dot product and the
+    value mix ignore the padding) and everything in fp16."""
+
+    def padded(t):
+        pads = g.op(
+            "Constant",
+            value_t=torch.tensor(
+                [0, 0, 0, 0, 0, 0, 0, ATTENTION_HEAD_SIZE - _constant(head_size, "i")]
+            ),
+        )
+        zero = g.op("Constant", value_t=torch.tensor(0.0, dtype=torch.float16))
+        return g.op(
+            "Pad",
+            g.op("Cast", t, to_i=onnx.TensorProto.FLOAT16),
+            pads,
+            zero,
+            mode_s="constant",
+        )
+
+    out = g.op(
+        "Attention",
+        padded(query),
+        padded(key),
+        padded(value),
+        keep,
+        is_causal_i=0,
+        q_num_heads_i=1,
+        kv_num_heads_i=1,
+        scale_f=_constant(scale, "f"),
+        softcap_f=0.0,
+    )
+    return g.op("Cast", out, to_i=onnx.TensorProto.FLOAT)
+
+
+try:
+    torch.onnx.register_custom_op_symbolic(
+        "zoo::patch_attention", _symbolic_patch_attention, 18
+    )
+except RuntimeError:  # registered already in this process
+    pass
 
 
 def offset2batch(offset: Tensor) -> Tensor:
@@ -332,8 +422,41 @@ class PointROPE(nn.Module):
         return torch.cat(rotated, dim=-1)
 
 
+class SubMConv3dOp(nn.Module):
+    """Sub-manifold sparse 3D convolution as an operator: the kernel is an
+    argument.
+
+    ``neighbors`` is a ``[k**3, N]`` table: entry ``[j, i]`` is the point at
+    ``grid_coord[i] + offset[j]`` (offsets x-major, like the kernel axes) or -1
+    when that voxel is empty; -1 gathers a zero row.
+
+    The operator is a module of its own so that the hierarchical export makes
+    the kernel an input of its function: the TensorRT ``SubMConv3d`` plugin
+    (a gather-GEMM, which never materializes the im2col) is created from the
+    call as it is.
+    """
+
+    def forward(
+        self,
+        feat: Tensor,
+        neighbors: Tensor,
+        weight: Tensor,
+        bias: Tensor | None = None,
+    ) -> Tensor:
+        """Args:
+        feat: ``(N, in_channels)`` point features.
+        neighbors: ``(k**3, N)`` int neighbour table of :func:`_neighbors`.
+        weight: ``(out_channels, k, k, k, in_channels)`` kernel, x-major.
+        bias: ``(out_channels,)`` or none.
+        """
+        # im2col: one row per point holding all of its neighbours
+        col = F.pad(feat, (0, 0, 0, 1))[neighbors.t()].flatten(1)
+        return F.linear(col, weight.flatten(1), bias)
+
+
 class SubMConv3d(nn.Module):
-    """Sub-manifold sparse 3D convolution, the ``spconv.SubMConv3d`` equivalent.
+    """Sub-manifold sparse 3D convolution, the ``spconv.SubMConv3d`` equivalent:
+    the layer holds the kernel, :class:`SubMConv3dOp` applies it.
 
     ``neighbors`` is a ``[k**3, N]`` table: entry ``[j, i]`` is the point at
     ``grid_coord[i] + offset[j]`` (offsets x-major, like the kernel axes) or -1
@@ -357,15 +480,14 @@ class SubMConv3d(nn.Module):
         if self.bias is not None:
             bound = 1 / math.sqrt(in_channels * kernel_size**3)
             nn.init.uniform_(self.bias, -bound, bound)
+        self.op = SubMConv3dOp()
 
     def forward(self, feat: Tensor, neighbors: Tensor) -> Tensor:
         """Args:
         feat: ``(N, in_channels)`` point features.
         neighbors: ``(k**3, N)`` int neighbour table of :func:`_neighbors`.
         """
-        # im2col: one row per point holding all of its neighbours
-        col = F.pad(feat, (0, 0, 0, 1))[neighbors.t()].flatten(1)
-        return F.linear(col, self.weight.flatten(1), self.bias)
+        return self.op(feat, neighbors, self.weight, self.bias)
 
 
 class Embedding(nn.Module):
@@ -392,6 +514,27 @@ class Embedding(nn.Module):
         return act(norm(conv(feat, neighbors)))
 
 
+class GridPoolMax(nn.Module):
+    """The projection and the max of :class:`GridPooling` as an operator: a
+    module of its own so that the hierarchical export makes them arguments, and
+    the TensorRT ``GridPoolMax`` plugin (a gather-GEMM with the max, which never
+    materializes the members' projected features) takes the call as it is.
+    """
+
+    def forward(
+        self, feat: Tensor, members: Tensor, weight: Tensor, bias: Tensor
+    ) -> Tensor:
+        """Args:
+        feat: ``(N, in_channels)`` point features.
+        members: ``[stride**3, clusters]`` table of :func:`_pool`.
+        weight: ``(out_channels, in_channels)`` projection.
+        bias: ``(out_channels,)`` projection bias.
+
+        Returns ``(clusters, out_channels)``.
+        """
+        return F.linear(feat[members.t()], weight, bias).amax(dim=1)
+
+
 class GridPooling(nn.Module):
     """Stride pooling: project, max over every ``stride`` voxel, then norm + act."""
 
@@ -409,13 +552,15 @@ class GridPooling(nn.Module):
             nn.Sequential(norm_layer(out_channels)) if norm_layer else nn.Identity()
         )
         self.act = act_layer() if act_layer else nn.Identity()
+        self.op = GridPoolMax()
 
     def forward(self, feat: Tensor, members: Tensor) -> Tensor:
         """Args:
         feat: ``(N, in_channels)`` point features.
         members: ``[stride**3, clusters]`` table of :func:`_pool`.
         """
-        return self.act(self.norm(self.proj(feat[members.t()]).amax(dim=1)))
+        proj = self.op(feat, members, self.proj.weight, self.proj.bias)
+        return self.act(self.norm(proj))
 
 
 class GridUnpooling(nn.Module):
@@ -522,10 +667,16 @@ class PointROPEAttention(nn.Module):
             t.reshape(-1, self.patch_size, heads, head_dim).transpose(1, 2)
             for t in (q, k, v)
         )
-        # the mask is float32 whatever the activation dtype
-        bias = mask.reshape(-1, 1, 1, self.patch_size).to(q.dtype)
-        scores = torch.softmax(q @ k.transpose(-1, -2) * self.scale + bias, dim=-1)
-        attn = scores @ v
+        # the keys to attend to, shared by the heads and the queries; the
+        # operator pads the head dimension, the padding is dropped here
+        keep = mask.reshape(-1, 1, 1, self.patch_size) > -1
+        if torch.compiler.is_exporting():  # the dynamo exporter: the plain ops
+            scores = q @ k.transpose(-1, -2) * self.scale
+            attn = torch.softmax(scores.masked_fill(~keep, -torch.inf), dim=-1) @ v
+        else:
+            attn = torch.ops.zoo.patch_attention(q, k, v, keep, self.scale, head_dim)[
+                ..., :head_dim
+            ]
         attn = attn.transpose(1, 2).reshape(-1, self.channels)
         return self.proj(attn[inverse])
 
@@ -637,6 +788,12 @@ class PointLayout(nn.Module):
 
     Args: the stage configuration of :class:`LitePT`. ``order_rows`` is how
         many serialization orders the blocks of every stage use.
+        ``max_points`` bounds the clusters of every pooling stage.
+
+    The function is replaced by the TensorRT ``PointLayout`` plugin
+    (``xpu-low-level/src/nvidia/plugins/litept``) on an engine build; it needs
+    no data but the two inputs. :meth:`onnx_attributes` is the stage
+    configuration that plugin is created with.
     """
 
     def __init__(
@@ -651,6 +808,7 @@ class PointLayout(nn.Module):
         order: Sequence[str],
         order_rows: Sequence[int],
         shuffle_orders: bool,
+        max_points: Sequence[int] | None = None,
     ):
         super().__init__()
         self.num_stages = num_stages
@@ -663,6 +821,8 @@ class PointLayout(nn.Module):
         self.order = order
         self.order_rows = order_rows
         self.shuffle_orders = shuffle_orders
+        self.max_points = list(max_points) if max_points else [0] * (num_stages - 1)
+        assert len(self.max_points) == num_stages - 1
 
     @property
     def names(self) -> list[str]:
@@ -676,6 +836,39 @@ class PointLayout(nn.Module):
             if self.enc_attn[s] or self.dec_attn[s]:
                 names += [f"stage{s}_order", f"stage{s}_inverse", f"stage{s}_mask"]
         return names
+
+    def onnx_attributes(self) -> dict[str, int | list[int]]:
+        """The stage configuration, as attributes of the node calling this
+        function in a hierarchical export: what the TensorRT ``PointLayout``
+        plugin is created with (integers only, ONNX node attributes).
+        ``orders`` are ``z``, ``z-trans``, ``hilbert``, ``hilbert-trans`` as 0
+        to 3; ``conv``/``attn`` tell which stages have a neighbour table and
+        patch layout, ``order_rows`` how many serialization orders each uses,
+        ``max_points`` the clusters a pooling stage holds at most on an
+        engine (0: no bound).
+        """
+        stride = (
+            [self.stride] * (self.num_stages - 1)
+            if isinstance(self.stride, int)
+            else list(self.stride)
+        )
+        codes = {"z": 0, "z-trans": 1, "hilbert": 2, "hilbert-trans": 3}
+        return {
+            "num_stages": self.num_stages,
+            "strides": stride,
+            "conv": [
+                int(self.enc_conv[s] or self.dec_conv[s])
+                for s in range(self.num_stages)
+            ],
+            "attn": [
+                int(self.enc_attn[s] or self.dec_attn[s])
+                for s in range(self.num_stages)
+            ],
+            "patch_sizes": [int(p) for p in self.enc_patch_size],
+            "order_rows": [int(r) for r in self.order_rows],
+            "orders": [codes[o] for o in self.order],
+            "max_points": [int(s) for s in self.max_points],
+        }
 
     @torch.no_grad()
     def forward(
@@ -724,12 +917,14 @@ class LitePT(nn.Module):
 
     Args: the hyper-parameters of the reference implementation.
         ``attn_drop``, ``proj_drop`` and ``drop_path`` are accepted for config
-        compatibility; they only matter in training.
+        compatibility; they only matter in training. ``max_points`` bounds the
+        clusters of every pooling stage on a TensorRT engine.
     """
 
     def __init__(
         self,
         in_channels=4,
+        max_points: Sequence[int] | None = None,
         order=ORDERS,
         stride=(2, 2, 2, 2),
         enc_depths=(2, 2, 2, 6, 2),
@@ -886,6 +1081,7 @@ class LitePT(nn.Module):
             order=self.order,
             order_rows=rows,
             shuffle_orders=shuffle_orders,
+            max_points=max_points,
         )
 
     @property

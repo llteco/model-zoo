@@ -17,13 +17,13 @@ from torch import nn
 from zoo.model.litept import (
     Block,
     Embedding,
-    GridPooling,
+    GridPoolMax,
     GridUnpooling,
     LitePTSegmentor,
     Point,
     PointLayout,
     PointROPEAttention,
-    SubMConv3d,
+    SubMConv3dOp,
     build_litept,
 )
 
@@ -191,27 +191,43 @@ class ExportLitePT(nn.Module):
         bookkeeping (serialization orders, neighbour tables, pooling clusters,
         patch padding) runs inside the graph, as ``PointLayout``: a ``TopK``
         over every point, ``Unique``, ``NonZero``, ``CumSum`` and ``Range`` of
-        data-dependent sizes. onnxruntime runs it. Per the ONNX-TensorRT
-        operator table TensorRT has no ``Unique``, takes ``TopK`` only for a
-        ``K`` under 3840 and ``NonZero``/``CumSum`` only in floating point,
-        so it cannot build this graph (not tested here); every other operator
-        of the model is on its supported list.
+        data-dependent sizes. onnxruntime runs it; TensorRT does not: its
+        parser rejects the ``Unique`` (trtexec 10.16), while the rest of the
+        model builds as it is.
         ``--export-with-hier`` makes ``PointLayout`` a single sub-function of
         the combined model, taking ``grid_coord`` and ``offset``; the other
         functions are plain network. Add ``-d <dir>`` to keep its body as
-        ``PointLayout_<i>.onnx``. This export traces the shapes of the export
+        ``PointLayout_<i>.onnx``. An engine build swaps the function for the
+        TensorRT ``PointLayout`` plugin, and the sparse convolution and the
+        grid pooling (``SubMConv3dOp``, ``GridPoolMax``, whose dense
+        formulation materializes every point's neighbours) for their
+        gather-GEMM plugins (``xpu-low-level/src/nvidia/plugins/litept``):
+        ``xpu nv dump litept.onnx --nested-operators 'PointLayout.*'
+        'SubMConv3dOp.*' 'GridPoolMax.*'``. A ``torch.compile`` kernel bundle
+        cannot stand in: the module graph-breaks at every sort, unique and
+        data-dependent size, and the replay is static-shape. The attention is
+        the ONNX ``Attention`` operator (opset 23) in fp16, the head
+        dimension padded to 32: the form TensorRT's fused kernel takes.
+        ``max_points`` bounds the clusters of every pooling stage of a
+        TensorRT engine, which sizes the stage's buffers for it; unbounded, a
+        stage takes the extent of the input, which with the plugins builds
+        on a 16 GiB card for 835k voxels (4.6 GiB at the peak of the build,
+        1.8 GiB at run time). The bound remains a contract: an inference past
+        it fails. This export traces the shapes of the export
         inputs. Pass constructor options as ``--name=value``: a bare value
         after the module name is read as an input shape. The reference
         reshuffles the serialization orders on every call, evaluation included;
         the exported model keeps them in the configured order.
     """
 
+    # the operators with a TensorRT plugin come first: the layout TensorRT
+    # cannot run, and the two that would materialize every neighbour's features
     hier = [
-        PointLayout,  # the part TensorRT cannot run: a sub-function of its own
-        SubMConv3d,
+        PointLayout,
+        SubMConv3dOp,
+        GridPoolMax,
         PointROPEAttention,
         Block,
-        GridPooling,
         GridUnpooling,
         Embedding,
     ]
@@ -223,6 +239,7 @@ class ExportLitePT(nn.Module):
         num_points: int = 16384,
         checkpoint: str = "",
         random_init: bool = False,
+        max_points: str = "",
     ):
         """Loads the official checkpoint by default.
 
@@ -233,6 +250,8 @@ class ExportLitePT(nn.Module):
             num_points: voxels of the synthetic cloud used as export inputs.
             checkpoint: explicit checkpoint path; overrides the download.
             random_init: skip the weights entirely (no download, random init).
+            max_points: bound on the clusters of every pooling stage on a
+                TensorRT engine, comma-separated, one per stage (0: no bound).
         """
         super().__init__()
         spec = _DATASETS[dataset]
@@ -244,7 +263,14 @@ class ExportLitePT(nn.Module):
         self.model = LitePTSegmentor(
             spec.num_classes,
             72,
-            build_litept(variant, spec.in_channels, shuffle_orders=False),
+            build_litept(
+                variant,
+                spec.in_channels,
+                shuffle_orders=False,
+                max_points=[int(s) for s in max_points.split(",")]
+                if max_points
+                else None,
+            ),
         )
         self.in_channels = spec.in_channels
         self.grid_size = spec.grid_size
