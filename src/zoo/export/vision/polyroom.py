@@ -89,6 +89,18 @@ class ExportPolyRoom(nn.Module):
         ``linear``); TensorRT 10.16 still implements the opset-16 dialect, so a
         opset-20+ graph parses but samples with the wrong mode and silently
         produces different numbers.
+
+        The batch axis is dynamic: a request may carry any number of
+        floorplans inside the engine's optimization profile. The image stays
+        at the trained resolution (the backbone's spatial shapes and the
+        deformable attention's normalized offsets are traced for it), and
+        ``room_inial`` keeps the released model's 800 queries.
+
+        Every operator of the graph has a native TensorRT layer, including the
+        ``GridSample`` of the deformable attention, so no custom plugin is
+        needed. ``hier`` is the per-layer dispatch hook if a plugin is added
+        later: ``xpu nv dump polyroom.onnx -nr <dir> -no 'MSDeformAttn.*'``
+        swaps those functions for a ``trt::`` plugin.
     """
 
     hier = [
@@ -162,3 +174,14 @@ class ExportPolyRoom(nn.Module):
     @property
     def output_names(self):
         return ["pred_logits", "pred_coords"]
+
+    @property
+    def dynamic_axes(self) -> dict[str, dict[int, str]]:
+        """Floorplans are batched; the image resolution stays as trained."""
+        return {
+            "image": {0: "batch"},
+            "room_inial": {0: "batch"},
+            "room_inial_mask": {0: "batch"},
+            "pred_logits": {0: "batch"},
+            "pred_coords": {0: "batch"},
+        }
