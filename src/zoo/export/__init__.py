@@ -182,6 +182,7 @@ def export(
             ),
             input_names=getattr(model, "input_names", None),
             output_names=getattr(model, "output_names", None),
+            dynamic_axes=getattr(model, "dynamic_axes", None),
             fold_nodes_to_functions=getattr(model, "fold_nodes_to_functions", True),
             cutlass_tune=getattr(model, "cutlass_tune", True),
         )
